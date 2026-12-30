@@ -1,8 +1,13 @@
 import sqlite3 from "sqlite3";
 import * as fs from "fs";
+import * as path from "path";
 import { DbAdapter } from "./adapter.js";
 
 console.error("[INFO] Initializing SQLite database adapter");
+
+const FARS_DATABASE_DIR = "/home/pi/fars";
+const ATTACHABLE_SQLITE_EXTENSIONS = new Set([".db", ".sqlite", ".sqlite3"]);
+const FARS_DATABASE_EXCLUDE_LIST = new Set(["commute_pa_sv.sqlite"]);
 
 /**
  * Locate the SpatiaLite loadable module across platforms.
@@ -26,6 +31,12 @@ function findSpatialitePath(): string | null {
     if (fs.existsSync(p)) return p;
   }
   return null;
+}
+
+function toAttachAlias(filePath: string): string {
+  const parsed = path.parse(filePath);
+  const sanitized = parsed.name.replace(/[^A-Za-z0-9_]/g, "_").replace(/_+/g, "_");
+  return sanitized.match(/^[A-Za-z_]/) ? sanitized : `db_${sanitized}`;
 }
 
 /**
@@ -57,7 +68,7 @@ export class SqliteAdapter implements DbAdapter {
    */
   private attachDatabase(dbPath: string, alias: string): Promise<void> {
     return new Promise((resolve) => {
-      const uri = `file:${dbPath}?mode=ro&immutable=1`;
+      const uri = `file:${dbPath}?mode=ro&immutable=1`.replace(/'/g, "''");
       this.db!.exec(`ATTACH DATABASE '${uri}' AS ${alias}`, (err) => {
         if (err) {
           console.error(`[ERROR] Failed to attach ${alias} database: ${err.message}`);
@@ -131,6 +142,31 @@ export class SqliteAdapter implements DbAdapter {
     return this.all("PRAGMA database_list") as Promise<Array<{ seq: number; name: string; file: string }>>;
   }
 
+  private async attachSqliteDatabasesInDirectory(dirPath: string): Promise<void> {
+    if (!fs.existsSync(dirPath)) return;
+
+    const seenAliases = new Set<string>();
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true })
+      .filter((entry) =>
+        entry.isFile()
+        && ATTACHABLE_SQLITE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+        && !FARS_DATABASE_EXCLUDE_LIST.has(entry.name)
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      const dbPath = path.join(dirPath, entry.name);
+      let alias = toAttachAlias(dbPath);
+      let suffix = 2;
+      while (seenAliases.has(alias)) {
+        alias = `${toAttachAlias(dbPath)}_${suffix}`;
+        suffix += 1;
+      }
+      seenAliases.add(alias);
+      await this.attachDatabase(dbPath, alias);
+    }
+  }
+
   /**
    * Initialize the SQLite database connection
    */
@@ -161,6 +197,7 @@ export class SqliteAdapter implements DbAdapter {
           await this.attachDatabaseIfExists('/var/lib/commutedash/tiger.sqlite', 'tiger');
           await this.attachDatabaseIfExists('/var/lib/commutedash/caltrans.sqlite', 'caltrans');
           await this.attachDatabaseIfExists('/var/lib/commutedash/pems.sqlite', 'pems');
+          await this.attachSqliteDatabasesInDirectory(FARS_DATABASE_DIR);
 
           // Load SpatiaLite extension
           const spatialitePath = findSpatialitePath();
